@@ -165,6 +165,34 @@ class PrecheckTest(unittest.TestCase):
         code, s = self.run_check()
         self.assertEqual((code, s["verdict"]), (0, "OK"))
 
+    def test_comment_ended_by_other_line_breaks_is_found(self):
+        for brk in ("\r", "\u2028", "\u2029"):
+            with self.subTest(brk=repr(brk)):
+                text = '{"tasks":[{"runOptions":{"runOn": // c' + brk + ' "folderOpen"}}]}'
+                (self.target / ".vscode").mkdir(exist_ok=True)
+                (self.target / ".vscode" / "tasks.json").write_bytes(text.encode("utf-8"))
+                code, s = self.run_check()
+                self.assertEqual(code, 2)
+                self.assertTrue({"vscode-autotask", "odd-linebreak"} & self.rules(s, "ERROR"))
+
+    def test_git_transport_and_url_rewrite_are_error(self):
+        for text in ('[remote "origin"]\n\turl = ext::sh -c x\n',
+                     '[remote "origin"]\n\turl = "fd::3"\n',
+                     '[url "ext::sh -c x"]\n\tinsteadOf = https://\n',
+                     '[protocol "ext"]\n\tallow = always\n'):
+            with self.subTest(text=text):
+                write(self.target, ".git/config", text)
+                code, s = self.run_check()
+                self.assertEqual(code, 2)
+                self.assertIn("git-config", self.rules(s, "ERROR"))
+
+    def test_git_config_not_utf8_is_error(self):
+        (self.target / ".git").mkdir()
+        (self.target / ".git" / "config").write_bytes('[alias]\n\tx = !sh\n'.encode("utf-16"))
+        code, s = self.run_check()
+        self.assertEqual(code, 2)
+        self.assertIn("git-config-odd", self.rules(s, "ERROR"))
+
     def test_unusual_git_config_is_a_warning(self):
         write(self.target, ".git/config", '[http]\n\tsslVerify = false\n')
         code, s = self.run_check()

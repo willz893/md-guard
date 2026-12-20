@@ -80,6 +80,12 @@ RULES = {
     "git-config": ("Git config", "git 設定",
                    "Git settings that can run a command or pull in another config file.",
                    "git の実行時にコマンドを動かす、または別の設定ファイルを読み込む設定があります。"),
+    "git-config-odd": ("Git config", "git 設定",
+                       "A git config that is too large, has NUL bytes or is not UTF-8. Git may read it differently: check it by hand.",
+                       "大きすぎる・NUL を含む・UTF-8 でない git の設定です。git と読み方がずれるおそれがあるため、手で確認してください。"),
+    "odd-linebreak": ("Odd line breaks", "珍しい改行",
+                      "Uses a bare CR or U+2028/U+2029 line break. Editors and this check may read it differently.",
+                      "単独の CR や U+2028/U+2029 の改行があります。エディタとこの点検で読み方がずれるおそれがあります。"),
     "git-config-review": ("Git config", "git 設定",
                           "Git settings a normal clone does not write. Unless you cloned this yourself, read them.",
                           "通常の clone では書かれない git の設定があります。自分で clone したものでなければ中身を確認してください。"),
@@ -176,6 +182,10 @@ def clean(text: str, n: int = SNIPPET_LEN) -> str:
     return t if len(t) <= n else t[: n - 1] + "…"
 
 
+_LINE_BREAK = re.compile(r"[\r\n\u2028\u2029]")
+ODD_LINE_BREAK = re.compile(r"\r(?!\n)|[\u2028\u2029]")
+
+
 def strip_jsonc(text: str) -> str:
     """Remove // and /* */ comments and trailing commas, outside strings only (JSONC as VS Code reads it)."""
     out: list[str] = []
@@ -196,8 +206,8 @@ def strip_jsonc(text: str) -> str:
             out.append(c)
             i += 1
         elif text.startswith("//", i):
-            j = text.find("\n", i)
-            i = n if j < 0 else j
+            m = _LINE_BREAK.search(text, i)
+            i = n if m is None else m.start()
         elif text.startswith("/*", i):
             j = text.find("*/", i + 2)
             i = n if j < 0 else j + 2
@@ -249,6 +259,7 @@ GIT_DANGEROUS = re.compile(
     r"^(include\.path|includeif\..*\.path|core\.(hookspath|fsmonitor|sshcommand|askpass|pager|editor|gitproxy|"
     r"alternaterefscommand|worktree)|sequence\.editor|diff\.external|alias\..*|credential\..*|pager\..*|"
     r"filter\..*\.(clean|smudge|process)|merge\..*\.driver|diff\..*\.(textconv|command)|gpg\..*program|"
+    r"protocol\..*allow|url\..*\.(insteadof|pushinsteadof)|"
     r".*\.(sshcommand|askpass|helper|driver|textconv|uploadpack|receivepack|proxy|gitproxy|packobjectshook|"
     r"program|cmd|command|editor|external))$")
 GIT_BENIGN = re.compile(
@@ -256,6 +267,10 @@ GIT_BENIGN = re.compile(
     r"autocrlf|longpaths)|remote\..*\.(url|fetch|pushurl|tagopt|prune)|branch\..*\.(remote|merge|rebase|"
     r"vscode-merge-base)|extensions\.(objectformat|worktreeconfig)|user\.(name|email)|init\.defaultbranch|"
     r"pull\.(rebase|ff)|fetch\.prune|gc\..*|lfs\.repositoryformatversion)$")
+
+
+# a "<helper>::" transport (ext::, fd::, ...) in a URL runs a program
+GIT_TRANSPORT = re.compile(r'^\s*"?[A-Za-z0-9+.\-]+::')
 
 
 def git_config_entries(text: str) -> list[tuple[str, str]]:
@@ -333,6 +348,8 @@ class Scanner:
         text = self.read_text(p)
         if text is None:
             return None, []
+        if level == "ERROR" and ODD_LINE_BREAK.search(text):
+            self.add("ERROR", self.rel(p), "odd-linebreak")
         try:
             return load_jsonc(text)
         except (json.JSONDecodeError, RecursionError):
@@ -386,9 +403,13 @@ class Scanner:
         for cfg in configs:
             if not cfg.is_file():
                 continue
+            text = self.read_git_config(cfg)
+            if text is None:
+                continue
             danger, unknown = [], []
-            for name, value in git_config_entries(self.read_text(cfg) or ""):
-                if GIT_DANGEROUS.match(name) or value.lstrip('"').startswith("!"):
+            for name, value in git_config_entries(text):
+                if (GIT_DANGEROUS.match(name) or value.lstrip('"').startswith("!")
+                        or (name.endswith((".url", ".pushurl")) and GIT_TRANSPORT.match(value))):
                     danger.append(f"{name} = {value}")
                 elif not GIT_BENIGN.match(name):
                     unknown.append(name)
@@ -396,6 +417,23 @@ class Scanner:
                 self.add("ERROR", self.rel(cfg), "git-config", "; ".join(danger))
             if unknown:
                 self.add("WARNING", self.rel(cfg), "git-config-review", ", ".join(sorted(set(unknown))[:20]))
+
+    def read_git_config(self, cfg: Path) -> str | None:
+        """Read git config the way git does: raw bytes, UTF-8. Anything odd is an ERROR, never a partial scan."""
+        try:
+            size = cfg.stat().st_size
+            data = cfg.read_bytes() if size <= MAX_READ_BYTES else b""
+        except OSError as e:
+            self.add("ERROR", self.rel(cfg), "git-config-odd", str(e))
+            return None
+        if size > MAX_READ_BYTES or b"\x00" in data:
+            self.add("ERROR", self.rel(cfg), "git-config-odd", f"{size} bytes")
+            return None
+        try:
+            return data.decode("utf-8")
+        except UnicodeDecodeError:
+            self.add("ERROR", self.rel(cfg), "git-config-odd", data.decode("latin-1")[:300])
+            return None
 
     def check_agent_dir(self, d: Path) -> None:
         for p in d.rglob("*"):
