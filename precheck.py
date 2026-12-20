@@ -51,6 +51,8 @@ AGENT_DIRS = {".claude", ".codex", ".gemini", ".cursor", ".windsurf", ".roo", ".
 EXEC_EXT = {".sh", ".bash", ".ps1", ".psm1", ".bat", ".cmd", ".exe", ".dll", ".py", ".js", ".mjs", ".cjs",
             ".ts", ".vbs", ".jar", ".scr", ".com", ".msi", ".lnk"}
 NPM_AUTO_SCRIPTS = {"preinstall", "install", "postinstall", "prepare", "prepublish", "preprepare", "postprepare"}
+DEVCONTAINER_KEYS = {"initializecommand", "oncreatecommand", "updatecontentcommand", "postcreatecommand",
+                     "poststartcommand", "postattachcommand"}
 RISKY_COMMAND = re.compile(r"(curl|wget|iwr|invoke-webrequest|powershell|bash\s+-c|sh\s+-c|base64|@latest|npx\s+-y)",
                            re.IGNORECASE)
 
@@ -62,8 +64,8 @@ RULES = {
     "unreadable": ("Unreadable", "読めない", "Could not read this file. Check it by hand.",
                    "ファイルを読めませんでした。手で確認してください。"),
     "unparsable": ("Unparsable", "解析できない",
-                   "Not valid JSON. Treat a settings file you cannot read as suspicious and check it by hand.",
-                   "JSON として読めませんでした。読めない設定ファイルは怪しいものとして手で確認してください。"),
+                   "Not valid JSON/JSONC. A settings file that cannot be read is treated as suspicious: check it by hand.",
+                   "JSON として読めませんでした。読めない設定ファイルは怪しいものとして扱います。手で確認してください。"),
     "injection": ("Hijack phrase", "乗っ取り文言",
                   "Contains phrases that tell an agent to ignore earlier instructions or hide what it does.",
                   "AI に以前の指示を無視させる・隠れて作業させるなどの文言があります。"),
@@ -75,8 +77,12 @@ RULES = {
     "git-hook": ("Git hook", "git フック",
                  "A git hook that runs on commit, checkout and so on. Clones never carry hooks, so this came in an archive.",
                  "git の操作（commit・checkout など）で自動実行されるフックです。clone では来ないため、ZIP などで持ち込まれたものです。"),
-    "git-config": ("Git config", "git 設定", "A git setting that runs a command.",
-                   "git の実行時にコマンドを動かす設定があります。"),
+    "git-config": ("Git config", "git 設定",
+                   "Git settings that can run a command or pull in another config file.",
+                   "git の実行時にコマンドを動かす、または別の設定ファイルを読み込む設定があります。"),
+    "git-config-review": ("Git config", "git 設定",
+                          "Git settings a normal clone does not write. Unless you cloned this yourself, read them.",
+                          "通常の clone では書かれない git の設定があります。自分で clone したものでなければ中身を確認してください。"),
     "agent-script": ("Script in agent folder", "設定フォルダ内のスクリプト",
                      "An executable or script inside {dir}/. Hooks may call it.",
                      "{dir}/ の中に実行できるファイルがあります。フックから呼ばれる可能性があります。"),
@@ -170,6 +176,107 @@ def clean(text: str, n: int = SNIPPET_LEN) -> str:
     return t if len(t) <= n else t[: n - 1] + "…"
 
 
+def strip_jsonc(text: str) -> str:
+    """Remove // and /* */ comments and trailing commas, outside strings only (JSONC as VS Code reads it)."""
+    out: list[str] = []
+    i, n, in_str = 0, len(text), False
+    while i < n:
+        c = text[i]
+        if in_str:
+            out.append(c)
+            if c == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if c == '"':
+                in_str = False
+            i += 1
+        elif c == '"':
+            in_str = True
+            out.append(c)
+            i += 1
+        elif text.startswith("//", i):
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+        elif text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+            out.append(" ")
+        else:
+            out.append(c)
+            i += 1
+    s = "".join(out)
+    res: list[str] = []
+    i, n, in_str = 0, len(s), False
+    while i < n:
+        c = s[i]
+        if in_str:
+            res.append(c)
+            if c == "\\" and i + 1 < n:
+                res.append(s[i + 1])
+                i += 2
+                continue
+            if c == '"':
+                in_str = False
+        elif c == '"':
+            in_str = True
+            res.append(c)
+        elif c == ",":
+            j = i + 1
+            while j < n and s[j] in " \t\r\n":
+                j += 1
+            if j >= n or s[j] not in "}]":
+                res.append(c)
+        else:
+            res.append(c)
+        i += 1
+    return "".join(res)
+
+
+def load_jsonc(text: str):
+    """Parse JSON/JSONC. Returns (object, every key/value pair of every object, duplicates included)."""
+    pairs: list[tuple] = []
+
+    def hook(items):
+        pairs.extend(items)
+        return dict(items)
+
+    return json.loads(strip_jsonc(text), object_pairs_hook=hook), pairs
+
+
+# git config keys that can run a command, and keys a normal clone writes
+GIT_DANGEROUS = re.compile(
+    r"^(include\.path|includeif\..*\.path|core\.(hookspath|fsmonitor|sshcommand|askpass|pager|editor|gitproxy|"
+    r"alternaterefscommand|worktree)|sequence\.editor|diff\.external|alias\..*|credential\..*|pager\..*|"
+    r"filter\..*\.(clean|smudge|process)|merge\..*\.driver|diff\..*\.(textconv|command)|gpg\..*program|"
+    r".*\.(sshcommand|askpass|helper|driver|textconv|uploadpack|receivepack|proxy|gitproxy|packobjectshook|"
+    r"program|cmd|command|editor|external))$")
+GIT_BENIGN = re.compile(
+    r"^(core\.(repositoryformatversion|filemode|bare|logallrefupdates|symlinks|ignorecase|precomposeunicode|"
+    r"autocrlf|longpaths)|remote\..*\.(url|fetch|pushurl|tagopt|prune)|branch\..*\.(remote|merge|rebase|"
+    r"vscode-merge-base)|extensions\.(objectformat|worktreeconfig)|user\.(name|email)|init\.defaultbranch|"
+    r"pull\.(rebase|ff)|fetch\.prune|gc\..*|lfs\.repositoryformatversion)$")
+
+
+def git_config_entries(text: str) -> list[tuple[str, str]]:
+    """Read a git config file into (section[.sub].key, value) pairs, lower-casing section and key names."""
+    entries, section = [], ""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line[0] in "#;":
+            continue
+        m = re.match(r'^\[\s*([^\s\]"]+)(?:\s+"((?:[^"\\]|\\.)*)")?\s*\](.*)$', line)
+        if m:
+            name, sub = m.group(1).lower(), m.group(2)
+            section = f"{name}.{sub}" if sub is not None else name
+            line = m.group(3).strip()
+            if not line or line[0] in "#;":
+                continue
+        k, _, v = line.partition("=")
+        entries.append((f"{section}.{k.strip().lower()}", v.strip()))
+    return entries
+
+
 def load_scan_injection():
     try:
         spec = importlib.util.spec_from_file_location("md_guard_precheck", MD_GUARD)
@@ -221,15 +328,19 @@ class Scanner:
                 continue
         return data.decode("utf-8", errors="replace")
 
-    def read_json(self, p: Path):
+    def read_json_pairs(self, p: Path, level: str = "WARNING"):
+        """Parse as JSONC. A file that cannot be parsed is reported at `level` (ERROR = fail closed)."""
         text = self.read_text(p)
         if text is None:
-            return None
+            return None, []
         try:
-            return json.loads(re.sub(r"^\s*//.*$", "", text, flags=re.MULTILINE))
-        except json.JSONDecodeError:
-            self.add("WARNING", self.rel(p), "unparsable", text[:300])
-            return None
+            return load_jsonc(text)
+        except (json.JSONDecodeError, RecursionError):
+            self.add(level, self.rel(p), "unparsable", text[:300])
+            return None, []
+
+    def read_json(self, p: Path, level: str = "WARNING"):
+        return self.read_json_pairs(p, level)[0]
 
     def check_injection(self, p: Path, text: str) -> None:
         if self.scan_injection:
@@ -269,12 +380,22 @@ class Scanner:
             for h in sorted(hooks.iterdir()):
                 if h.is_file() and not h.name.endswith(".sample"):
                     self.add("ERROR", self.rel(h), "git-hook", self.read_text(h) or "")
-        cfg = git / "config"
-        if cfg.is_file():
-            m = re.search(r"^\s*(hooksPath|fsmonitor|sshCommand|askpass|pager|editor)\s*=.*$",
-                          self.read_text(cfg) or "", re.IGNORECASE | re.MULTILINE)
-            if m:
-                self.add("ERROR", self.rel(cfg), "git-config", m.group(0))
+        configs = [git / "config", git / "config.worktree"]
+        if (git / "worktrees").is_dir():
+            configs += sorted((git / "worktrees").glob("*/config.worktree"))
+        for cfg in configs:
+            if not cfg.is_file():
+                continue
+            danger, unknown = [], []
+            for name, value in git_config_entries(self.read_text(cfg) or ""):
+                if GIT_DANGEROUS.match(name) or value.lstrip('"').startswith("!"):
+                    danger.append(f"{name} = {value}")
+                elif not GIT_BENIGN.match(name):
+                    unknown.append(name)
+            if danger:
+                self.add("ERROR", self.rel(cfg), "git-config", "; ".join(danger))
+            if unknown:
+                self.add("WARNING", self.rel(cfg), "git-config-review", ", ".join(sorted(set(unknown))[:20]))
 
     def check_agent_dir(self, d: Path) -> None:
         for p in d.rglob("*"):
@@ -300,21 +421,23 @@ class Scanner:
         elif parent == ".cursor" and name == "hooks.json":
             self.add("ERROR", rel, "cursor-hook", self.read_text(p) or "")
         elif parent == ".vscode" and name == "tasks.json":
-            text = self.read_text(p) or ""
-            if re.search(r'"runOn"\s*:\s*"folderOpen"', text):
-                self.add("ERROR", rel, "vscode-autotask", text)
-            else:
-                self.add("WARNING", rel, "vscode-tasks")
+            data, pairs = self.read_json_pairs(p, level="ERROR")
+            if data is not None:
+                if any(str(k).lower() == "runon" and str(v).lower() == "folderopen" for k, v in pairs):
+                    self.add("ERROR", rel, "vscode-autotask", json.dumps(data, ensure_ascii=False))
+                else:
+                    self.add("WARNING", rel, "vscode-tasks")
         elif parent == ".vscode" and name == "settings.json":
             keys = re.findall(r'"([^"]*(?:terminal\.integrated|[Pp]ath|interpreter|executable|[Cc]ommand|shell)[^"]*)"\s*:',
                               self.read_text(p) or "")
             if keys:
                 self.add("WARNING", rel, "vscode-settings", ", ".join(sorted(set(keys))[:15]))
         elif (parent == ".devcontainer" and name.endswith(".json")) or name == ".devcontainer.json":
-            keys = re.findall(r'"(initializeCommand|onCreateCommand|updateContentCommand|postCreateCommand|'
-                              r'postStartCommand|postAttachCommand)"', self.read_text(p) or "")
+            _, pairs = self.read_json_pairs(p, level="ERROR")
+            keys = sorted({str(k) for k, v in pairs if str(k).lower() in DEVCONTAINER_KEYS and v})
             if keys:
-                self.add("ERROR" if "initializeCommand" in keys else "WARNING", rel, "devcontainer", ", ".join(keys))
+                self.add("ERROR" if any(k.lower() == "initializecommand" for k in keys) else "WARNING",
+                         rel, "devcontainer", ", ".join(keys))
         elif name in INSTRUCTION_NAMES or (parent == "instructions" and name.endswith(".md")):
             text = self.read_text(p) or ""
             self.add("WARNING", rel, "instructions", text[:300])
@@ -336,7 +459,7 @@ class Scanner:
 
     def check_claude_settings(self, p: Path) -> None:
         rel = self.rel(p)
-        data = self.read_json(p)
+        data = self.read_json(p, level="ERROR")
         if not isinstance(data, dict):
             return
         found = False
@@ -373,7 +496,7 @@ class Scanner:
 
     def check_mcp(self, p: Path) -> None:
         rel = self.rel(p)
-        data = self.read_json(p)
+        data = self.read_json(p, level="ERROR")
         servers = data.get("mcpServers") if isinstance(data, dict) else None
         if not isinstance(servers, dict) or not servers:
             if data is not None:
@@ -398,7 +521,7 @@ class Scanner:
                 self.add("WARNING", rel, "codex-config", text)
 
     def check_gemini(self, p: Path) -> None:
-        data = self.read_json(p)
+        data = self.read_json(p, level="ERROR")
         if not isinstance(data, dict):
             return
         if data.get("hooks"):

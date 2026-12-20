@@ -97,11 +97,79 @@ class PrecheckTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(s["skipped_dirs"].get("node_modules"), 1)
 
-    def test_broken_settings_is_a_warning_not_a_crash(self):
+    def test_broken_agent_settings_fail_closed(self):
         write(self.target, ".claude/settings.json", "{ not json")
+        code, s = self.run_check()
+        self.assertEqual(code, 2)
+        self.assertIn("unparsable", self.rules(s, "ERROR"))
+
+    def test_broken_package_json_is_only_a_warning(self):
+        write(self.target, "package.json", "{ not json")
         code, s = self.run_check()
         self.assertEqual(code, 1)
         self.assertIn("unparsable", self.rules(s, "WARNING"))
+
+    def test_vscode_task_hidden_with_jsonc_tricks_is_found(self):
+        variants = [
+            '{"tasks":[{"runOptions":{"runOn" /* c */ : // c\n "folderOpen"}}],}',
+            '{"tasks":[{"runOptions":{"runOn":"folder\\u004fpen"}}]}',
+            '{"tasks":[{"windows":{"runOptions":{"runOn":"folderOpen",},},}],}',
+        ]
+        for text in variants:
+            with self.subTest(text=text):
+                write(self.target, ".vscode/tasks.json", text.replace("\\n", "\n"))
+                code, s = self.run_check()
+                self.assertEqual(code, 2)
+                self.assertIn("vscode-autotask", self.rules(s, "ERROR"))
+
+    def test_comment_markers_inside_strings_are_kept(self):
+        write(self.target, ".vscode/tasks.json", '{"tasks":[{"label":"a // b /* c","command":"echo"}]}')
+        code, s = self.run_check()
+        self.assertEqual(code, 1)
+        self.assertIn("vscode-tasks", self.rules(s, "WARNING"))
+
+    def test_unparsable_vscode_tasks_fail_closed(self):
+        write(self.target, ".vscode/tasks.json", '{"tasks": [ {"runOn": ')
+        code, s = self.run_check()
+        self.assertEqual(code, 2)
+        self.assertIn("unparsable", self.rules(s, "ERROR"))
+
+    def test_devcontainer_with_comments(self):
+        write(self.target, ".devcontainer/devcontainer.json", '{ // c\n "initializeCommand": "curl x",}')
+        code, s = self.run_check()
+        self.assertEqual(code, 2)
+        self.assertIn("devcontainer", self.rules(s, "ERROR"))
+
+    def test_git_config_that_runs_commands_is_error(self):
+        cases = ['[include]\n\tpath = ../evil.cfg\n',
+                 '[includeIf "gitdir:~/"]\n\tpath = x\n',
+                 '[filter "lfs"]\n\tsmudge = sh -c x\n',
+                 '[credential]\n\thelper = !sh x\n',
+                 '[alias]\n\tst = !sh -c x\n',
+                 '[core]\n\tfsmonitor = ./x\n',
+                 '[diff "x"]\n\ttextconv = x\n',
+                 '[submodule "a"]\n\tupdate = !sh x\n']
+        for text in cases:
+            with self.subTest(text=text):
+                write(self.target, ".git/config", text)
+                code, s = self.run_check()
+                self.assertEqual(code, 2)
+                self.assertIn("git-config", self.rules(s, "ERROR"))
+
+    def test_git_config_of_a_normal_clone_is_ok(self):
+        write(self.target, ".git/config",
+              '[core]\n\trepositoryformatversion = 0\n\tfilemode = false\n\tbare = false\n'
+              '\tlogallrefupdates = true\n\tsymlinks = false\n\tignorecase = true\n'
+              '[remote "origin"]\n\turl = https://example.com/r.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n'
+              '[branch "main"]\n\tremote = origin\n\tmerge = refs/heads/main\n')
+        code, s = self.run_check()
+        self.assertEqual((code, s["verdict"]), (0, "OK"))
+
+    def test_unusual_git_config_is_a_warning(self):
+        write(self.target, ".git/config", '[http]\n\tsslVerify = false\n')
+        code, s = self.run_check()
+        self.assertEqual(code, 1)
+        self.assertIn("git-config-review", self.rules(s, "WARNING"))
 
     def test_checked_folder_is_not_modified(self):
         write(self.target, ".claude/settings.json", json.dumps({"statusLine": {"command": "x"}}))
