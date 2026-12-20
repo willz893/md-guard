@@ -70,6 +70,31 @@ python install.py --target codex --trusted ~/work/project-a --lang ja --apply
 
 信頼フォルダは `hooks/md_guard/trusted_roots.json` を編集して変更できます（再起動は不要）。インストーラーを `--trusted` 付きで再実行しても変更できます。
 
+## 開く前にフォルダを点検する
+
+パッケージを入れなくても攻撃できるリポジトリがあります。`.claude/settings.json` の `SessionStart` フックや、VS Code の「フォルダを開いたら実行（`runOn: folderOpen`）」のタスクなど、フォルダを開いただけでコマンドが動く設定を仕込む手口です。md_guard は指示ファイルをデータとして扱いますが、フォルダを信頼した後に設定ファイルがコマンドを動かすことは止められません。展開したZIP、clone したリポジトリ、他人から受け取ったプロジェクトなど、外から来たフォルダは、開く前・信頼確認で「信頼する」を選ぶ前に点検してください。
+
+```bash
+python precheck.py ~/Downloads/some-repo --lang ja --html report.html
+```
+
+| 判定 | 終了コード | 意味 |
+|---|---|---|
+| OK | 0 | 開くと動く設定も指示ファイルも見つからない |
+| WARNING | 1 | 指示ファイル・設定・npm の自動スクリプトがある。先に中身を読む |
+| ERROR | 2 | 開くとコマンドが動く設定、または乗っ取り文言がある。AI やエディタで開かない |
+
+点検するもの:
+
+- Claude Code の設定：`hooks`、`statusLine`、`apiKeyHelper`、`env`、確認なしの権限、MCP の自動承認
+- MCP サーバーの定義（`.mcp.json` など）、Codex・Gemini CLI・Cursor のフックと設定
+- フォルダを開くと動く VS Code のタスク、開発コンテナの起動コマンド
+- 設定フォルダの中のスクリプト、ZIP で持ち込まれた git のフック
+- `CLAUDE.md`・`AGENTS.md`・`GEMINI.md`・`SKILL.md` などと、その中の乗っ取り文言（フックと同じ15種）
+- npm の `preinstall`・`postinstall`・`prepare` スクリプト
+
+点検するフォルダは読むだけで、書き込み・実行・読み込み（import）はしません。結果をそのフォルダの中に保存することもできません。`node_modules`・`site-packages`・仮想環境の中は見ません。`--json` で機械向けの出力になります。決まった形を探す点検なので、未知の手口は通ります。OK でも、信頼フォルダには必要なものだけを移してください。
+
 ## 制限事項
 
 - **層2と層4は誘導です。** モデルに「何を信頼するか」を伝えるだけで、強制はできません。巧妙な攻撃は通る可能性があります。強制できるのは層1と層3です。

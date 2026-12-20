@@ -102,6 +102,38 @@ Files touched:
 To change trusted folders later, edit `hooks/md_guard/trusted_roots.json` (no restart needed) or run the
 installer again with `--trusted`.
 
+## Check a folder before you open it
+
+Some repositories attack without any package install: they ship agent or editor settings that run a command
+as soon as the folder is opened, such as a `SessionStart` hook in `.claude/settings.json` or a VS Code task with
+`runOn: folderOpen`. md_guard treats instruction files as data, but it cannot stop a settings file from running
+a command once you trust the folder. So check anything from outside (an extracted archive, a fresh clone,
+a project someone sent you) **before** you open it or accept the folder-trust prompt:
+
+```bash
+python precheck.py ~/Downloads/some-repo --html report.html
+```
+
+| Result | Exit code | Meaning |
+|---|---|---|
+| OK | 0 | nothing found that runs on open, and no instruction files |
+| WARNING | 1 | instruction files, settings or npm install scripts: read them first |
+| ERROR | 2 | settings that run commands on open, or hijack phrases: do not open the folder with an agent or editor |
+
+It looks for:
+
+- Claude Code settings: `hooks`, `statusLine`, `apiKeyHelper`, `env`, permission bypass, MCP auto-approval
+- MCP server definitions (`.mcp.json` and others), Codex / Gemini CLI / Cursor hooks and settings
+- VS Code tasks that run on folder open, dev container start-up commands
+- scripts inside agent folders, git hooks that came in an archive
+- `CLAUDE.md`, `AGENTS.md`, `GEMINI.md`, `SKILL.md` and similar files, plus the same 15 hijack patterns as the hooks
+- npm `preinstall` / `postinstall` / `prepare` scripts
+
+The checked folder is only read: nothing in it is written, run or imported, and reports cannot be saved inside it.
+`node_modules`, `site-packages` and virtual environments are not entered. Use `--lang ja` for Japanese output and
+`--json` for machine-readable output. It is a pattern check: an unknown technique will get through, so move only
+what you need into a trusted folder even when the result is OK.
+
 ## Limitations
 
 - **Layers 2 and 4 are advisory.** They tell the model what to trust; they cannot force it. A determined

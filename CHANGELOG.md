@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `precheck.py`: check a folder from outside before opening it. Reports agent and editor settings that run
+  commands on open (Claude Code hooks and helpers, MCP definitions, Codex / Gemini CLI / Cursor hooks, VS Code
+  `folderOpen` tasks, dev containers, git hooks from archives), instruction files with hijack phrases, and npm
+  install scripts. Read-only; English and Japanese; text, JSON and HTML output; exit code 0 / 1 / 2
 - README: name this repository as the only official source, and warn against paid or repackaged copies
 - README.ja: add the Security section
 
