@@ -119,6 +119,7 @@ python precheck.py ~/Downloads/some-repo --html report.html
 | OK | 0 | nothing found that runs on open, and no instruction files |
 | WARNING | 1 | instruction files, settings or npm install scripts: read them first |
 | ERROR | 2 | settings that run commands on open, or hijack phrases: do not open the folder with an agent or editor |
+| - | 3 | could not check (the folder does not exist, or a report path is inside it) |
 
 It looks for:
 

@@ -1,11 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.2.0 — 2026-12-20
 
 - `precheck.py`: check a folder from outside before opening it. Reports agent and editor settings that run
   commands on open (Claude Code hooks and helpers, MCP definitions, Codex / Gemini CLI / Cursor hooks, VS Code
-  `folderOpen` tasks, dev containers, git hooks from archives), instruction files with hijack phrases, and npm
-  install scripts. Read-only; English and Japanese; text, JSON and HTML output; exit code 0 / 1 / 2
+  `folderOpen` tasks, dev containers, git hooks and git config from archives), instruction files with hijack
+  phrases, and npm install scripts. Read-only; English and Japanese; text, JSON and HTML output;
+  exit code 0 (OK) / 1 (WARNING) / 2 (ERROR) / 3 (could not check)
+  - Settings files are read as JSONC the way VS Code reads them; git config is read the way git reads it
+    (quotes, escapes, line continuation, `include`, `<helper>::` transports)
+  - Fails closed: a settings file or git config that cannot be parsed, or that uses unusual line breaks or
+    control characters, is reported as ERROR instead of being guessed at
 - README: name this repository as the only official source, and warn against paid or repackaged copies
 - README.ja: add the Security section
 
