@@ -186,6 +186,30 @@ class PrecheckTest(unittest.TestCase):
                 self.assertEqual(code, 2)
                 self.assertIn("git-config", self.rules(s, "ERROR"))
 
+    def test_git_config_continuation_and_quotes_are_read_like_git(self):
+        cases = ['[alias]\n\tst = \\\n!sh -c x\n',              # value continued on the next line
+                 '[core]\n\tfsmon\\\nitor = x\n',                 # (git refuses this: odd)
+                 '[remote "o"]\n\turl = "e"xt::sh -c x\n',        # quotes hide the transport
+                 '[remote "o"]\n\turl = e\\\nxt::sh -c x\n',      # continuation hides it
+                 '[remote "o"]\n\turl = "ext"::sh\n',
+                 '[alias]\n\tst = "!"sh\n',
+                 '[alias]\n\tst = x\r!sh\n',                      # bare CR
+                 '[credential]\n\thelper = x\x0b\n',             # vertical tab
+                 '[alias]\n\tst = "unterminated\n']
+        for text in cases:
+            with self.subTest(text=text):
+                write(self.target, ".git/config", text)
+                code, s = self.run_check()
+                self.assertEqual(code, 2)
+                self.assertTrue({"git-config", "git-config-odd"} & self.rules(s, "ERROR"))
+
+    def test_git_config_comments_and_quotes_parse(self):
+        from precheck import git_config_entries
+        got = git_config_entries('[remote "origin"] # c\n\turl = "https://x/r.git" ; c\n'
+                                 '[Branch "main"]\n\tRemote = origin\n\tmerge = refs/heads/main\n')
+        self.assertEqual(got, [("remote.origin.url", "https://x/r.git"),
+                               ("branch.main.remote", "origin"), ("branch.main.merge", "refs/heads/main")])
+
     def test_git_config_not_utf8_is_error(self):
         (self.target / ".git").mkdir()
         (self.target / ".git" / "config").write_bytes('[alias]\n\tx = !sh\n'.encode("utf-16"))

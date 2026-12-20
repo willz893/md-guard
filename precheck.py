@@ -81,8 +81,10 @@ RULES = {
                    "Git settings that can run a command or pull in another config file.",
                    "git の実行時にコマンドを動かす、または別の設定ファイルを読み込む設定があります。"),
     "git-config-odd": ("Git config", "git 設定",
-                       "A git config that is too large, has NUL bytes or is not UTF-8. Git may read it differently: check it by hand.",
-                       "大きすぎる・NUL を含む・UTF-8 でない git の設定です。git と読み方がずれるおそれがあるため、手で確認してください。"),
+                       "A git config that is too large, not UTF-8, malformed, or has unusual line breaks or control characters. "
+                       "Git may read it differently from this check: read it by hand.",
+                       "大きすぎる・UTF-8 でない・形が崩れている・珍しい改行や制御文字を含む git の設定です。"
+                       "git と読み方がずれるおそれがあるため、手で確認してください。"),
     "odd-linebreak": ("Odd line breaks", "珍しい改行",
                       "Uses a bare CR or U+2028/U+2029 line break. Editors and this check may read it differently.",
                       "単独の CR や U+2028/U+2029 の改行があります。エディタとこの点検で読み方がずれるおそれがあります。"),
@@ -270,25 +272,87 @@ GIT_BENIGN = re.compile(
 
 
 # a "<helper>::" transport (ext::, fd::, ...) in a URL runs a program
-GIT_TRANSPORT = re.compile(r'^\s*"?[A-Za-z0-9+.\-]+::')
+GIT_TRANSPORT = re.compile(r"^\s*[A-Za-z0-9+.\-]+::")
+# characters git and this parser might treat differently: refuse to guess
+GIT_ODD = re.compile(r"\r(?!\n)|[\x0b\x0c\x1c-\x1e\x85\u2028\u2029]")
+_GIT_ESCAPES = {"\\": "\\", '"': '"', "n": "\n", "t": "\t", "b": "\b"}
+
+
+def git_url_is_transport(value: str) -> bool:
+    head = value.split("/", 1)[0]
+    return bool(GIT_TRANSPORT.match(value)) or "::" in head
 
 
 def git_config_entries(text: str) -> list[tuple[str, str]]:
-    """Read a git config file into (section[.sub].key, value) pairs, lower-casing section and key names."""
-    entries, section = [], ""
-    for raw in text.splitlines():
-        line = raw.strip()
-        if not line or line[0] in "#;":
-            continue
-        m = re.match(r'^\[\s*([^\s\]"]+)(?:\s+"((?:[^"\\]|\\.)*)")?\s*\](.*)$', line)
-        if m:
+    """Parse git config as git does: quotes, \\ escapes, backslash line continuation, # and ; comments.
+    Returns (section[.subsection].key, value) with section and key lower-cased.
+    Raises ValueError where git itself would refuse the file (bad escape, unterminated quote, bad header)."""
+    entries: list[tuple[str, str]] = []
+    section, pos, n = "", 0, len(text)
+    while pos < n:
+        c = text[pos]
+        if c in " \t\r\n":
+            pos += 1
+        elif c in "#;":
+            end = text.find("\n", pos)
+            pos = n if end < 0 else end + 1
+        elif c == "[":
+            end = text.find("]", pos)
+            if end < 0:
+                raise ValueError("unterminated section header")
+            header = text[pos + 1:end]
+            m = re.fullmatch(r'\s*([A-Za-z0-9.\-]+)(?:\s+"((?:[^"\\\n]|\\.)*)")?\s*', header)
+            if not m:
+                raise ValueError("bad section header")
             name, sub = m.group(1).lower(), m.group(2)
-            section = f"{name}.{sub}" if sub is not None else name
-            line = m.group(3).strip()
-            if not line or line[0] in "#;":
-                continue
-        k, _, v = line.partition("=")
-        entries.append((f"{section}.{k.strip().lower()}", v.strip()))
+            if sub is not None:
+                sub = re.sub(r"\\(.)", r"\1", sub)
+            section = name if sub is None else f"{name}.{sub}"
+            pos = end + 1
+        else:
+            m = re.compile(r"[A-Za-z][A-Za-z0-9\-]*").match(text, pos)
+            if not m:
+                raise ValueError("bad key")
+            key, pos = m.group(0).lower(), m.end()
+            while pos < n and text[pos] in " \t":
+                pos += 1
+            out: list[str] = []
+            if pos < n and text[pos] == "=":
+                pos += 1
+                in_q = False
+                while pos < n:
+                    ch = text[pos]
+                    if ch == "\n" or (ch == "\r" and text[pos + 1:pos + 2] == "\n"):
+                        if in_q:
+                            raise ValueError("unterminated quote")
+                        break
+                    if not in_q and ch in "#;":
+                        end = text.find("\n", pos)
+                        pos = n if end < 0 else end
+                        break
+                    if ch == "\\":
+                        nxt = text[pos + 1:pos + 2]
+                        if nxt == "\n":
+                            pos += 2
+                            continue
+                        if text[pos + 1:pos + 3] == "\r\n":
+                            pos += 3
+                            continue
+                        if nxt not in _GIT_ESCAPES:
+                            raise ValueError("bad escape")
+                        out.append(_GIT_ESCAPES[nxt])
+                        pos += 2
+                        continue
+                    if ch == '"':
+                        in_q = not in_q
+                    else:
+                        out.append(ch)
+                    pos += 1
+                if in_q:
+                    raise ValueError("unterminated quote")
+            elif pos < n and text[pos] not in "\r\n#;":
+                raise ValueError("bad key line")
+            entries.append((f"{section}.{key}", "".join(out).strip()))
     return entries
 
 
@@ -406,10 +470,18 @@ class Scanner:
             text = self.read_git_config(cfg)
             if text is None:
                 continue
+            if GIT_ODD.search(text):
+                self.add("ERROR", self.rel(cfg), "git-config-odd", "unusual line break or control character")
+                continue
+            try:
+                entries = git_config_entries(text)
+            except ValueError as e:
+                self.add("ERROR", self.rel(cfg), "git-config-odd", str(e))
+                continue
             danger, unknown = [], []
-            for name, value in git_config_entries(text):
-                if (GIT_DANGEROUS.match(name) or value.lstrip('"').startswith("!")
-                        or (name.endswith((".url", ".pushurl")) and GIT_TRANSPORT.match(value))):
+            for name, value in entries:
+                if (GIT_DANGEROUS.match(name) or value.lstrip().startswith("!")
+                        or (name.endswith((".url", ".pushurl")) and git_url_is_transport(value))):
                     danger.append(f"{name} = {value}")
                 elif not GIT_BENIGN.match(name):
                     unknown.append(name)
